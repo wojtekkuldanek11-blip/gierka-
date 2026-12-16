@@ -307,7 +307,7 @@ const fmtTime = s => { s = Math.max(0, Math.ceil(s)); return Math.floor(s / 60) 
    --------------------------------------------------------------------- */
 const WORLD_SIZE = 9600;
 const MAP_K = 9600 / 4400 * 0.88;
-const PLAYER_R = 18;
+const PLAYER_R = 18, FLOOR_H = 150, EMPTY_A = [];
 const BASE_SPEED = 250;
 const SIM_STEP = 1 / 60;
 const MAX_HUMANS = 16;
@@ -434,7 +434,7 @@ const OBS = {
 };
 /* Wysokość przeszkód (na niskie można wskoczyć) */
 const OBS_H = { cactus: 1e9, crate: 44, mcrate: 52, fence: 60, sandbag: 46, hay: 42, rail: 26, barrel: 48, chest: 28, car: 50, fountain: 30, container: 72, pump: 55 };
-function obsH(o) { if (o.k === 'rock') return o.r * 0.9; if (o.k === 'log') return Math.min(o.w, o.h); return OBS_H[o.k] || 1e9; }
+function obsH(o) { if (o.hh) return o.hh; if (o.k === 'rock') return o.r * 0.9; if (o.k === 'log') return Math.min(o.w, o.h); return OBS_H[o.k] || 1e9; }
 const isSolid = o => o.alive && OBS[o.k].solid && !(o.k === 'door' && o.open);
 const blocksBullets = o => o.alive && OBS[o.k].bb && !(o.k === 'door' && o.open);
 const obsCenter = o => o.c ? { x: o.x, y: o.y } : { x: o.x + o.w / 2, y: o.y + o.h / 2 };
@@ -540,12 +540,80 @@ class World {
     this.size = WORLD_SIZE;
     this.obs = []; this.bushes = []; this.buildings = []; this.zones = []; this.paths = [];
     this.bridges = []; this.roadLines = []; this.locations = []; this.lootSpots = []; this.chestSpots = []; this.decor = [];
-    this.lakes = [];
+    this.lakes = []; this.plats = []; this.ramps = []; this.platGrid = new Map();
     this.cell = 160; this.grid = new Map(); this.qstamp = 1;
     this.rp = this.R() * 10;
     this.generate();
     this.buildHeightmap();
+    this.finishFloors();
   }
+  /* --- PIĘTRA: stropy (plats) i schody (ramps) --- */
+  /** Dodaje do budynku n kondygnacji + dach z wejściem; klatka schodowa przy krótszej ścianie */
+  addFloors(b, n, R) {
+    const T = 14, LW = 54, horiz = b.w >= b.h; // horiz: długa oś = x
+    const u0 = (horiz ? b.x : b.y) + T, u1 = (horiz ? b.x + b.w : b.y + b.h) - T, v0 = (horiz ? b.y : b.x) + T, v1 = (horiz ? b.y + b.h : b.x + b.w) - T;
+    if (u1 - u0 < 2 * LW + 80 || v1 - v0 < 110) return false;
+    // wybierz koniec bez drzwi w pasie klatki
+    const doorU = b.doors.map(d => horiz ? d.x : d.y);
+    let end = 0;
+    const bad = e => doorU.some(du => e === 0 ? du < u0 + 2 * LW + 30 : du > u1 - 2 * LW - 30);
+    if (bad(0)) { if (bad(1)) return false; end = 1; }
+    const W2 = (u, v, du, dv) => horiz ? { x: u, y: v, w: du, h: dv } : { x: v, y: u, w: dv, h: du };
+    const laneB = end === 0 ? u0 : u1 - LW, laneA = end === 0 ? u0 + LW : u1 - 2 * LW; // B — przy ścianie, A — od środka
+    const restU0 = end === 0 ? u0 + 2 * LW : u0, restU1 = end === 0 ? u1 : u1 - 2 * LW;
+    const FH = FLOOR_H;
+    b.floors = n; b.hgt = n * FH + 26; b.flat = true;
+    b.stair = W2(Math.min(laneA, laneB), v0, 2 * LW, v1 - v0);
+    for (let k = 0; k < n; k++) { // rampa z poziomu k na k+1
+      const lane = k % 2 === 0 ? laneA : laneB;
+      this.ramps.push(Object.assign(W2(lane, v0 + 6, LW, v1 - v0 - 12), { ax: horiz ? 'y' : 'x', dir: k % 2 === 0 ? 1 : -1, z0: k * FH, z1: (k + 1) * FH, level: k, bid: b.id }));
+    }
+    for (let j = 1; j <= n; j++) { // strop poziomu j (j = n to dach) z otworem nad rampą j-1
+      const holeLane = (j - 1) % 2 === 0 ? laneA : laneB, solidLane = holeLane === laneA ? laneB : laneA;
+      this.plats.push(Object.assign(W2(restU0, v0, restU1 - restU0, v1 - v0), { z: j * FH, bid: b.id, roof: j === n, level: j }));
+      this.plats.push(Object.assign(W2(solidLane, v0, LW, v1 - v0), { z: j * FH, bid: b.id, roof: j === n, level: j }));
+      // łupy na piętrach (na dachu lepsze)
+      if (R) for (let q = 0; q < (j === n ? 1 : 2); q++) { const s = W2(restU0 + 40 + R() * Math.max(1, restU1 - restU0 - 80), v0 + 30 + R() * Math.max(1, v1 - v0 - 60), 0, 0); this.lootSpots.push({ x: s.x, y: s.y, z: j * FH, tier: j === n ? 2 : 1 }); }
+    }
+    for (const o of this.obs) if (o.bid === b.id && (o.k === 'wall' || o.k === 'window')) o.hh = b.hgt;
+    return true;
+  }
+  finishFloors() {
+    for (const p of this.plats) { p.g = this.terrainH(p.x + p.w / 2, p.y + p.h / 2); this._pgAdd(p); }
+    for (const r of this.ramps) { r.g = this.terrainH(r.x + r.w / 2, r.y + r.h / 2); this._pgAdd(r); }
+  }
+  _pgAdd(o) {
+    for (let gx = Math.floor(o.x / 200); gx <= Math.floor((o.x + o.w) / 200); gx++) for (let gy = Math.floor(o.y / 200); gy <= Math.floor((o.y + o.h) / 200); gy++) {
+      const k = gx * 4096 + gy; let a = this.platGrid.get(k); if (!a) this.platGrid.set(k, a = []); a.push(o);
+    }
+  }
+  platsNear(x, y) { return this.platGrid.get(Math.floor(x / 200) * 4096 + Math.floor(y / 200)) || EMPTY_A; }
+  rampH(r, x, y) {
+    const t = r.ax === 'y' ? clamp((y - r.y) / r.h, 0, 1) : clamp((x - r.x) / r.w, 0, 1);
+    return lerp(r.z0, r.z1, r.dir > 0 ? t : 1 - t);
+  }
+  /** Najniższy strop nad głową (dla skoku/sufitu) */
+  ceilAt(x, y, z) {
+    let c = 1e9;
+    for (const p of this.platsNear(x, y)) if (p.z !== undefined && p.z > z + 20 && p.z < c && x > p.x - 4 && x < p.x + p.w + 4 && y > p.y - 4 && y < p.y + p.h + 4) c = p.z;
+    return c;
+  }
+  /** Czy pocisk/wzrok (wysokości bezwzględne h0→h1) przecina strop między punktami */
+  platCross(x, y, dx, dy, len, hAt) {
+    if (!this.plats.length) return -1;
+    let prevH = hAt(0);
+    for (let t = 25; t <= len; t += 25) {
+      const px = x + dx * t, py = y + dy * t, h = hAt(t);
+      for (const p of this.platsNear(px, py)) {
+        if (p.z === undefined || px < p.x || px > p.x + p.w || py < p.y || py > p.y + p.h) continue;
+        const ph = p.g + p.z;
+        if ((prevH - ph) * (h - ph) <= 0) return t;
+      }
+      prevH = h;
+    }
+    return -1;
+  }
+  levelOf(z) { return Math.floor(((z || 0) + 12) / FLOOR_H); }
   /* --- wzgórza (tylko wizualne; rozgrywka jest na płaszczyźnie) --- */
   buildHeightmap() {
     const st = 64, n = Math.ceil(this.size / st) + 1, hm = new Float32Array(n * n), rp = this.rp;
@@ -622,7 +690,7 @@ class World {
     for (let pass = 0; pass < 2; pass++) {
       const near = this.query(p.x - r - 4, p.y - r - 4, p.x + r + 4, p.y + r + 4);
       for (const o of near) {
-        if (!isSolid(o)) continue;
+        if (!isSolid(o) && !(o.k === 'door' && o.alive && p.z > 110)) continue; // nad drzwiami na piętrze jest ściana
         if (p.z !== undefined && p.z >= obsH(o) - 6) continue; // nad niską przeszkodą (skok)
         if (o.c) {
           const dx = p.x - o.x, dy = p.y - o.y, rr = r + o.r, dd = dx * dx + dy * dy;
@@ -637,6 +705,16 @@ class World {
             if (m === l) p.x = o.x - r; else if (m === rr) p.x = o.x + o.w + r; else if (m === t) p.y = o.y - r; else p.y = o.y + o.h + r;
           }
         }
+      }
+    }
+    if (p.z !== undefined && this.ramps.length) { // boki schodów działają jak ściana
+      const lv = this.levelOf(p.z);
+      for (const rp of this.platsNear(p.x, p.y)) {
+        if (rp.z !== undefined || rp.level !== lv) continue;
+        const cx = clamp(p.x, rp.x, rp.x + rp.w), cy = clamp(p.y, rp.y, rp.y + rp.h), dx = p.x - cx, dy = p.y - cy, dd = dx * dx + dy * dy;
+        if (dd >= r * r || dd < 1e-6) continue;
+        if (this.rampH(rp, cx, cy) <= p.z + 24) continue;
+        const d = Math.sqrt(dd); p.x += dx / d * (r - d); p.y += dy / d * (r - d);
       }
     }
     p.x = clamp(p.x, r, this.size - r); p.y = clamp(p.y, r, this.size - r);
@@ -655,6 +733,7 @@ class World {
           const i = cy * n + cx; cost[i] = soft.has(o.k) ? Math.max(cost[i], 9) : 255;
         }
     }
+    for (const bd of this.buildings) if (bd.stair) { const st = bd.stair; for (let cx = Math.floor(st.x / C); cx <= Math.floor((st.x + st.w) / C); cx++) for (let cy = Math.floor(st.y / C); cy <= Math.floor((st.y + st.h) / C); cy++) if (cx >= 0 && cy >= 0 && cx < n && cy < n) cost[cy * n + cx] = 255; }
     // drzwi zawsze przechodnie (boty je otwierają) — przebij przejście przez ścianę
     for (const o of this.obs) if (o.k === 'door') {
       const bd = this.bounds(o), horiz = o.side === 'n' || o.side === 's';
@@ -711,6 +790,10 @@ class World {
     for (const o of this.query(x - r, y - r, x + r, y + r)) {
       if (!isSolid(o)) continue; const h = obsH(o);
       if (h < 1e8 && h <= z + 8 && h > f && this.overlap(o, x, y, r)) f = h;
+    }
+    if (this.plats.length) for (const p of this.platsNear(x, y)) {
+      if (p.z !== undefined) { if (p.z <= z + 10 && p.z > f && x > p.x - 3 && x < p.x + p.w + 3 && y > p.y - 3 && y < p.y + p.h + 3) f = p.z; }
+      else if (x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h) { const h = this.rampH(p, x, y); if (h <= z + 24 && h > f) f = h; }
     }
     return f;
   }
@@ -810,7 +893,14 @@ class World {
     }
     return { doors, wins };
   }
-  interiorSpot(b, R, m = 46) { return { x: b.x + m + R() * (b.w - 2 * m), y: b.y + m + R() * (b.h - 2 * m) }; }
+  interiorSpot(b, R, m = 46) {
+    let s;
+    for (let t = 0; t < 12; t++) {
+      s = { x: b.x + m + R() * (b.w - 2 * m), y: b.y + m + R() * (b.h - 2 * m) };
+      const st = b.stair; if (!st || s.x < st.x - 30 || s.x > st.x + st.w + 30 || s.y < st.y - 30 || s.y > st.y + st.h + 30) break;
+    }
+    return s;
+  }
 
   /* --- GENEROWANIE MAPY (6400 × 6400) --- */
   generate() {
@@ -933,6 +1023,7 @@ class World {
       const op = this.autoOpenings(R, dsides, 2 + Math.floor(R() * 3));
       const tall = R() < 0.6;
       const brick = R() < 0.55; const b = this.building(x, y, w, h, { roof: pick(roofs, R), floor: R() < 0.5 ? 'wood' : 'tile', wallC: brick ? pick(['#b5654a', '#a8583f', '#c07a5a', '#9c5a48'], R) : this.plaster(R), style: brick ? 'brick' : 'plaster', doors: op.doors, wins: op.wins, hgt: tall ? 300 + Math.floor(R() * 3) * 75 : 170, flat: tall, balc: tall });
+      if (tall) this.addFloors(b, b.hgt > 400 ? 3 : 2, R);
       for (let k = 0; k < 2; k++) this.lootSpots.push(Object.assign(this.interiorSpot(b, R), { tier: 0 }));
       this.chestSpots.push(Object.assign(this.interiorSpot(b, R, 60), { tier: 1 }));
       if (R() < 0.5) { const s = this.interiorSpot(b, R, 50); this.rect('crate', s.x - 20, s.y - 20, 40, 40); }
@@ -991,6 +1082,7 @@ class World {
     }
     const k1 = this.building(X + 80, Y + 560, 320, 210, { roof: '#55604f', floor: 'concrete', wallC: '#7a8470', doors: [['n', 0.5], ['e', 0.5]], wins: [['s', 0.3], ['s', 0.7], ['w', 0.5]] });
     const k2 = this.building(X + 520, Y + 600, 260, 220, { roof: '#3f4a3c', floor: 'tile', wallC: '#7a8470', doors: [['n', 0.4], ['w', 0.6]], wins: [['e', 0.5], ['s', 0.5]], hgt: 260, flat: true });
+    this.addFloors(k1, 2, R); this.addFloors(k2, 3, R); k2.name = 'Dowództwo';
     for (const b of [k1, k2]) { this.chestSpots.push(Object.assign(this.interiorSpot(b, R, 60), { tier: 2 })); this.lootSpots.push(Object.assign(this.interiorSpot(b, R), { tier: 2 })); }
     const sb = [[X + 560, Y + 470, 130, 26], [X + 760, Y + 470, 26, 110], [X + 880, Y + 560, 130, 26], [X + 420, Y + 470, 26, 90], [X + 860, Y + 760, 26, 120], [X + 1000, Y + 450, 110, 26]];
     for (const q of sb) this.rect('sandbag', q[0], q[1], q[2], q[3]);
@@ -1097,22 +1189,21 @@ class World {
     this.locations.push({ n: 'Blokowisko', x: X + 450, y: Y + 620, r: 720 });
     this.zones.push({ t: 'asphalt', x: X - 40, y: Y - 40, w: 980, h: 1330, block: true });
     const cols = ['#d9d4c4', '#c9d6dc', '#e3cfa8', '#cfd9c4', '#e0c4c0'];
-    const blocks = [[X, Y, 820, 180, 's'], [X, Y + 1070, 820, 180, 'n'], [X, Y + 260, 180, 730, 'e'], [X + 640, Y + 260, 180, 730, 'w']];
-    for (const [x, y, w, h, ds] of blocks) {
+    // trzy bloki z klatkami schodowymi — 4 piętra + dach (bez ścian działowych, żeby nic się nie blokowało)
+    const blocks = [[X, Y, 820, 200, 's', 4], [X, Y + 1050, 820, 200, 'n', 3], [X, Y + 320, 200, 640, 'e', 4]];
+    for (const [x, y, w, h, ds, fl] of blocks) {
       const horiz = w > h, wins = [];
-      for (const p of [0.12, 0.38, 0.62, 0.88]) wins.push([ds === 's' ? 'n' : ds === 'n' ? 's' : ds === 'e' ? 'w' : 'e', p]);
-      for (const p of [0.12, 0.88]) wins.push([ds, p]);
-      const b = this.building(x, y, w, h, { roof: '#6d6d6d', floor: 'tile', wallC: pick(cols, R), style: 'panel', doors: [[ds, 0.35], [ds, 0.65]], wins, hgt: 560 + Math.floor(R() * 2) * 90, flat: true, balc: true });
-      for (let k = 0; k < 4; k++) this.lootSpots.push(Object.assign(this.interiorSpot(b, R, 45), { tier: 1 }));
+      for (const p of [0.5, 0.75, 0.9]) wins.push([ds === 's' ? 'n' : ds === 'n' ? 's' : ds === 'e' ? 'w' : 'e', p]);
+      wins.push([ds, 0.88]);
+      const b = this.building(x, y, w, h, { roof: '#6d6d6d', floor: 'tile', wallC: pick(cols, R), style: 'panel', doors: [[ds, 0.45], [ds, 0.7]], wins, hgt: 600, flat: true, balc: true, name: 'Blok' });
+      this.addFloors(b, fl, R);
+      for (let k = 0; k < 3; k++) this.lootSpots.push(Object.assign(this.interiorSpot(b, R, 45), { tier: 1 }));
       this.chestSpots.push(Object.assign(this.interiorSpot(b, R, 50), { tier: 2 }));
-      const L = (horiz ? h : w) - 28, seg = (L - 70) / 2;
-      if (horiz) for (let i = 0; i < 3; i++) { this.rect('wall', x + 200 + i * 210, y + 14, 14, seg, { bid: b.id, side: 'w' }); this.rect('wall', x + 200 + i * 210, y + 14 + seg + 70, 14, seg, { bid: b.id, side: 'w' }); }
-      else for (let i = 0; i < 3; i++) { this.rect('wall', x + 14, y + 180 + i * 180, seg, 14, { bid: b.id, side: 'n' }); this.rect('wall', x + 14 + seg + 70, y + 180 + i * 180, seg, 14, { bid: b.id, side: 'n' }); }
     }
     this.zones.push({ t: 'lawn', x: X + 220, y: Y + 300, w: 380, h: 650 });
     this.decor.push({ t: 'playground', x: X + 410, y: Y + 520 });
     for (const [x, y] of [[X + 300, Y + 760], [X + 520, Y + 760], [X + 300, Y + 400], [X + 520, Y + 860]]) this.circ('tree', x, y, 20, { cr: 64, sw: R() * 6 });
-    for (let k = 0; k < 6; k++) this.rect('car', X + 230 + (k % 3) * 120, Y + 1000 - Math.floor(k / 3) * 0, 34, 70, { col: pick(['#d94a3a', '#3a78d9', '#e8e8e8', '#2b2b2b', '#5a7d3a'], R), vert: true });
+    for (let k = 0; k < 3; k++) this.rect('car', X + 330 + (k % 3) * 120, Y + 960, 34, 70, { col: pick(['#d94a3a', '#3a78d9', '#e8e8e8', '#2b2b2b', '#5a7d3a'], R), vert: true });
     this.chestSpots.push({ x: X + 410, y: Y + 660, tier: 1 });
     this.lootSpots.push({ x: X + 330, y: Y + 600, tier: 1 }, { x: X + 500, y: Y + 450, tier: 1 });
   }
@@ -1165,7 +1256,7 @@ class World {
     const names = ['Saloon', 'Szeryf', 'Bank', 'Sklep', 'Hotel', 'Kowal'];
     for (let i = 0; i < 6; i++) for (const side of [-1, 1]) {
       if ((i + (side > 0 ? 1 : 0)) % 4 === 3) continue;
-      const w = 200 + R() * 40, h = 170 + R() * 40, x = cx - 660 + i * 225, y = side < 0 ? cy - 80 - h : cy + 80;
+      const w = 190 + R() * 20, h = 170 + R() * 40, x = cx - 660 + i * 225, y = side < 0 ? cy - 80 - h : cy + 80;
       const ds = side < 0 ? 's' : 'n';
       const b = this.building(x, y, w, h, { roof: pick(['#7a5a3a', '#8a6a4a', '#6a4a2a'], R), floor: 'wood', wallC: pick(['#b08a5a', '#9a7a52', '#c49a6a', '#a8805a'], R), style: 'wood', doors: [[ds, 0.5, 70]], wins: [[ds, 0.15], [ds, 0.85], ['w', 0.5], ['e', 0.5]], hgt: R() < 0.5 ? 260 : 200, flat: true, name: pick(names, R) });
       this.decor.push({ t: 'porch', x: b.x, y: ds === 's' ? b.y + b.h : b.y - 40, w: b.w, h: 40 });
@@ -1230,9 +1321,11 @@ class World {
     seg(X, Y + T, Hd - 2 * T, false, [0.5]); seg(X + Wd - T, Y + T, Hd - 2 * T, false, [0.6]);
     for (const [x, y] of [[X, Y], [X + Wd, Y], [X, Y + Hd], [X + Wd, Y + Hd]]) { this.circ('tower', x, y, 48); this.decor.push({ t: 'tower', x, y, r: 48 }); }
     const kx = X + 220, ky = Y + 170;
-    for (const [x, y, w, h] of [[kx, ky, 200, 20], [kx, ky + 140, 70, 20], [kx + 130, ky + 140, 70, 20], [kx, ky, 20, 160], [kx + 180, ky, 20, 100]]) this.rect('wall', x, y, w, h, { col: '#7d7a72', hgt: 200, crenel: true });
-    this.chestSpots.push({ x: kx + 100, y: ky + 80, tier: 2 }, { x: X + 90, y: Y + 400, tier: 2 }, { x: X + 560, y: Y + 90, tier: 1 });
-    this.lootSpots.push({ x: X + 120, y: Y + 120, tier: 1 }, { x: X + 520, y: Y + 380, tier: 1 }, { x: kx + 60, y: ky + 60, tier: 2 });
+    // wieża zamkowa (donżon) — 4 piętra i taras na szczycie
+    const keep = this.building(kx, ky - 40, 210, 260, { roof: '#5a5650', floor: 'wood', wallC: '#8a867c', style: 'stone', doors: [['s', 0.5, 70]], wins: [['n', 0.7], ['e', 0.3], ['w', 0.7]], hgt: 600, flat: true, name: 'Donżon' });
+    keep.castle = true; this.addFloors(keep, 4, R);
+    this.chestSpots.push({ x: kx + 105, y: ky + 170, tier: 2 }, { x: X + 90, y: Y + 400, tier: 2 }, { x: X + 560, y: Y + 90, tier: 1 });
+    this.lootSpots.push({ x: X + 120, y: Y + 120, tier: 1 }, { x: X + 520, y: Y + 380, tier: 1 }, { x: kx + 60, y: ky + 180, tier: 2 });
     for (let k = 0; k < 6; k++) { const x = X + 60 + R() * (Wd - 120), y = Y + 60 + R() * (Hd - 120); if (this.isFree(x, y, 30, true)) this.circ('rock', x, y, 18 + R() * 16, { sd: R() * 1000 }); }
   }
 }
@@ -1248,13 +1341,14 @@ function moveBody(W, p, mx, my, sp, dt, grav) {
   const fl = W.floorAt(p.x, p.y, PLAYER_R - 5, p.z);
   if (p.z > fl + 0.5 || p.vz > 0) { p.vz -= (grav || GRAVITY) * dt; p.z += p.vz * dt; if (p.z <= fl) { p.z = fl; p.vz = 0; } }
   else { p.z = fl; p.vz = 0; }
+  if (W.plats.length && p.vz > 0) { const c = W.ceilAt(p.x, p.y, p.z); if (p.z + 112 > c) { p.z = Math.max(fl, c - 112); p.vz = 0; } }
 }
 /** Najbliższa rzecz do interakcji (przedmiot > skrzynia > drzwi) */
 function vehKind(id) { return id % 2 === 0 ? 'car' : 'quad'; }
-function findInteract(W, items, x, y) {
-  let best = null, bd = 62 * 62;
-  for (const it of items) { const d = d2(x, y, it.x, it.y); if (d < bd) { bd = d; best = { type: 'item', it }; } }
-  if (best) return best;
+function findInteract(W, items, x, y, z) {
+  let best = null, bd = 62 * 62; z = z || 0;
+  for (const it of items) { if (Math.abs((it.z || 0) - z) > 60) continue; const d = d2(x, y, it.x, it.y); if (d < bd) { bd = d; best = { type: 'item', it }; } }
+  if (best || z > 60) return best;
   bd = 78 * 78;
   for (const o of W.query(x - 90, y - 90, x + 90, y + 90)) {
     if (!o.alive) continue;
@@ -1339,8 +1433,13 @@ class Sim {
 
   /* ---------- PRZEDMIOTY ---------- */
   addItem(k, t, r, q, x, y, m, fx, fy) {
-    const it = { id: this.itemId++, k, t, r: r | 0, q: q | 0, x, y, m: m | 0 };
-    const tmp = { x, y }; this.w.collide(tmp, 12); it.x = tmp.x; it.y = tmp.y;
+    const it = { id: this.itemId++, k, t, r: r | 0, q: q | 0, x, y, m: m | 0, z: this.spawnZ || 0 };
+    // rozsuń przedmioty, żeby nie leżały jeden na drugim
+    for (let tr = 0; tr < 8; tr++) {
+      let clash = null; for (const o of this.items.values()) if (Math.abs((o.z || 0) - it.z) < 40 && d2(o.x, o.y, it.x, it.y) < 34 * 34) { clash = o; break; }
+      if (!clash) break; const a = Math.atan2(it.y - clash.y, it.x - clash.x) + (tr ? rand(-1, 1) : 0) || rand(0, TAU); it.x = clash.x + Math.cos(a) * 38; it.y = clash.y + Math.sin(a) * 38;
+    }
+    const tmp = { x: it.x, y: it.y, z: it.z }; this.w.collide(tmp, 12); it.x = tmp.x; it.y = tmp.y;
     this.items.set(it.id, it);
     this.emit({ e: 'ia', it: packItem(it), fx: fx === undefined ? undefined : fx | 0, fy: fy === undefined ? undefined : fy | 0 });
     return it;
@@ -1360,13 +1459,13 @@ class Sim {
   }
   spawnLootBundle(x, y, tier) {
     const roll = Math.random();
-    if (roll < 0.55) { const a = this.spawnWeapon(x, y, tier); if (a) this.addItem('a', a, 0, AMMO[a].pack, x + 26, y + 8); }
+    if (roll < 0.4) { const a = this.spawnWeapon(x, y, tier); if (a) this.addItem('a', a, 0, AMMO[a].pack, x + 26, y + 8); }
     else if (roll < 0.82) { const c = weighted(CONS_POOL); this.addItem('c', c, 0, c === 'mini' ? 2 : 1, x, y); }
     else { const a = this.S.mods.snipers ? 'heavy' : pick(AMMO_KEYS); this.addItem('a', a, 0, AMMO[a].pack, x, y); }
   }
   spawnFloorLoot() {
-    const p = [0.35, 0.6, 0.85, 1][this.S.loot], extra = this.S.loot === 3 ? 2 : 1;
-    for (const s of this.w.lootSpots) for (let k = 0; k < extra; k++) if (Math.random() < p) this.spawnLootBundle(s.x + k * 30, s.y + k * 20, s.tier);
+    const p = [0.28, 0.48, 0.7, 0.9][this.S.loot], extra = this.S.loot === 3 ? 2 : 1;
+    for (const s of this.w.lootSpots) for (let k = 0; k < extra; k++) if (Math.random() < p) { this.spawnZ = s.z || 0; this.spawnLootBundle(s.x + k * 30, s.y + k * 20, s.tier); this.spawnZ = 0; }
   }
   scatterPos(x, y, i, n) { const a = i / n * TAU + rand(-0.3, 0.3), d = rand(45, 70); return [x + Math.cos(a) * d, y + Math.sin(a) * d]; }
   openChest(p, o) {
@@ -1378,7 +1477,7 @@ class Sim {
     const a = this.spawnWeapon(x, y, tier, c.x, c.y);
     [x, y] = this.scatterPos(c.x, c.y, i++, n); if (a) this.addItem('a', a, 0, AMMO[a].pack, x, y, 0, c.x, c.y); else this.addItem('c', 'big', 0, 1, x, y, 0, c.x, c.y);
     [x, y] = this.scatterPos(c.x, c.y, i++, n); const cs = weighted(CONS_POOL); this.addItem('c', cs, 0, cs === 'mini' ? 3 : (cs === 'frag' ? 2 : 1), x, y, 0, c.x, c.y);
-    if (n > 3) { [x, y] = this.scatterPos(c.x, c.y, i++, n); this.spawnWeapon(x, y, tier, c.x, c.y); }
+    if (n > 3 && Math.random() < 0.5) { [x, y] = this.scatterPos(c.x, c.y, i++, n); this.spawnWeapon(x, y, tier, c.x, c.y); }
   }
   spawnSmallLoot(x, y, good) {
     if (Math.random() < (good ? 0.4 : 0.15)) { this.spawnWeapon(x, y, good ? 2 : 0, x, y); return; }
@@ -1413,7 +1512,9 @@ class Sim {
   dropSlot(p, i) {
     const s = p.inv[i]; if (!s || i === 0) return;
     const a = p.ang + Math.PI + rand(-0.6, 0.6);
+    this.spawnZ = this.w.levelOf(p.z) > 0 ? this.w.levelOf(p.z) * FLOOR_H : 0;
     this.addItem(s.k, s.t, s.r || 0, s.q || 1, p.x + Math.cos(a) * 34, p.y + Math.sin(a) * 34, s.m || 0);
+    this.spawnZ = 0;
     p.inv[i] = null;
   }
   dropAll(p) {
@@ -1422,7 +1523,9 @@ class Sim {
     for (const k of AMMO_KEYS) if (p.ammo[k] > 0) drops.push({ k: 'a', t: k, q: p.ammo[k] });
     drops.forEach((s, i) => {
       const a = i / Math.max(1, drops.length) * TAU, d = 30 + (i % 2) * 26;
+    this.spawnZ = this.w.levelOf(p.z) > 0 ? this.w.levelOf(p.z) * FLOOR_H : 0;
       this.addItem(s.k, s.t, s.r || 0, s.q || 1, p.x + Math.cos(a) * d, p.y + Math.sin(a) * d, s.m || 0, p.x, p.y);
+    this.spawnZ = 0;
     });
     p.inv = [{ k: 'w', t: 'pickaxe', r: 0 }, null, null, null, null];
     for (const k of AMMO_KEYS) p.ammo[k] = 0;
@@ -1594,7 +1697,7 @@ class Sim {
   interact(p) {
     let vb = null, vd = 1e9;
     for (const v of this.vehicles) if (!v.driver) { const d = d2(p.x, p.y, v.x, v.y), lim = (vehKind(v.id) === 'car' ? 85 : 70) ** 2; if (d < lim && d < vd) { vd = d; vb = v; } }
-    const t = findInteract(this.w, this.items.values(), p.x, p.y);
+    const t = findInteract(this.w, this.items.values(), p.x, p.y, p.z);
     if (vb && (!t || t.type !== 'item')) { vb.driver = p.id; p.veh = vb.id; this.cancelActions(p); this.emit({ e: 've', p: p.id, v: vb.id }); return; }
     if (!t) return;
     if (t.type === 'item') this.pickup(p, t.it);
@@ -1691,13 +1794,14 @@ class Sim {
       if (res.pl) {
         let dmg = base; if (def.falloff) dmg *= clamp(1 - (res.t - 120) / 380, 0.3, 1);
         dmg *= res.part === 'h' ? headMul : res.part === 'l' ? 0.75 : 1;
-        if (res.part === 'h' && def.cls !== 'sniper' && n === 1) dmg = Math.min(dmg, 34 + def.dmg * 0.9); // słaba broń nie zabija jednym strzałem w głowę
+        dmg *= 0.85; // ogólnie trochę słabsze bronie
+        if (res.part === 'h' && (def === WEAPONS.sniper || def === WEAPONS.hsniper)) dmg = 999; // snajperka w głowę = zawsze zabija
         const h = hits.get(res.pl) || { d: 0, head: false }; h.d += dmg; h.head = h.head || res.part === 'h'; hits.set(res.pl, h); mat = 1;
       } else if (res.o) { mat = MAT_CODE[OBS[res.o.k].mat] || 4; this.damageObs(res.o, base * (n > 1 ? 1.2 : 1.6) * (def.objMul || 1), p); }
       else if (res.ground) mat = 7;
       ends.push([res.x | 0, res.y | 0, mat, Math.round(res.h - this.w.terrainH(res.x, res.y))]);
     }
-    for (const [t, h] of hits) this.damage(t, h.d, p, def.name, { crit: h.head });
+    for (const [t, h] of hits) this.damage(t, h.d >= 999 ? h.d : Math.min(h.d, 88), p, def.name, { crit: h.head }); // tylko snajperka zabija jednym strzałem
     this.emit({ e: 'sh', p: p.id, w: item.t, r: item.r, a: +p.ang.toFixed(3), x: p.x | 0, y: p.y | 0, en: ends });
   }
   /** Śledzenie strzału: przeszkody + gracze (przelatuje przez członków drużyny) */
@@ -1719,6 +1823,8 @@ class Sim {
       if (rel < -10 || rel > top + 12 + t * 0.004) continue; // nad głową / pod nogami
       best = t; pl = q; part = rel > top - 30 ? 'h' : rel < (q.crouch ? 26 : 40) ? 'l' : 'b'; ground = false;
     }
+    const pc = W.platCross(x, y, dx, dy, best, hAt); // strop między piętrami zatrzymuje kulę
+    if (pc >= 0 && pc < best) { best = pc; pl = null; o = null; ground = true; }
     return { t: best, x: x + dx * best, y: y + dy * best, h: hAt(best), pl, part, ground, o: pl ? null : o };
   }
   swing(p) {
@@ -1888,9 +1994,17 @@ class Sim {
   canSee(b, q, d) {
     if (q.bush >= 0 && b.bush !== q.bush && d > 150) return false;
     for (const s of this.smokes) if (segCircle(b.x, b.y, q.x, q.y, s.x, s.y, s.r * 0.85)) return false;
-    const qb = this.w.buildingAt(q.x, q.y);
-    if (qb && qb !== this.w.buildingAt(b.x, b.y) && d > 230) return false;
-    const r = this.w.raycast(b.x, b.y, (q.x - b.x) / d, (q.y - b.y) / d, d);
+    const W = this.w;
+    if ((b.z || 0) > 100 || (q.z || 0) > 100) { // ktoś na piętrze/dachu — widoczność z uwzględnieniem wysokości
+      const E = W.terrainH(b.x, b.y) + (b.z || 0) + 90, Q = W.terrainH(q.x, q.y) + (q.z || 0) + 70, hAt = t => E + (Q - E) * t / d;
+      const dx = (q.x - b.x) / d, dy = (q.y - b.y) / d;
+      const r = W.raycast(b.x, b.y, dx, dy, d, (o, t) => { const h = obsH(o); const c = obsCenter(o); return hAt(t) - W.terrainH(c.x, c.y) > h + 2; });
+      if (r.o && r.t < d - 10) return false;
+      return W.platCross(b.x, b.y, dx, dy, d - 10, hAt) < 0;
+    }
+    const qb = W.buildingAt(q.x, q.y);
+    if (qb && qb !== W.buildingAt(b.x, b.y) && d > 230) return false;
+    const r = W.raycast(b.x, b.y, (q.x - b.x) / d, (q.y - b.y) / d, d);
     return !r.o || r.t > d - 10;
   }
   weaponScore(it) { return it && it.k === 'w' ? WEAPONS[it.t].score + it.r * 0.7 : 0; }
@@ -2134,7 +2248,7 @@ class Sim {
       const inZone = (x, y) => !sc2 || d2(x, y, sc2.x, sc2.y) < (sc2.r * 0.9) * (sc2.r * 0.9);
       for (const it of this.items.values()) {
         const d = dst(b.x, b.y, it.x, it.y); if (d > 650 || !inZone(it.x, it.y)) continue;
-        if (this.isBanned(b, 'item', it.id)) continue;
+        if (this.isBanned(b, 'item', it.id) || (it.z || 0) > 30) continue; // boty nie chodzą po schodach
         const w = this.itemWant(b, it); if (w <= 0) continue;
         const s = w / (d + 120); if (s > bs) { bs = s; best = { x: it.x, y: it.y, type: 'item', id: it.id }; }
       }
@@ -2180,8 +2294,8 @@ class Sim {
     return sc ? Object.assign(this.zonePoint(b, sc), { type: 'wander' }) : { x: W.size / 2, y: W.size / 2, type: 'wander' };
   }
 }
-const packItem = it => [it.id, it.k, it.t, it.r, it.q, Math.round(it.x), Math.round(it.y), it.m];
-const unpackItem = a => ({ id: a[0], k: a[1], t: a[2], r: a[3], q: a[4], x: a[5], y: a[6], m: a[7] });
+const packItem = it => [it.id, it.k, it.t, it.r, it.q, Math.round(it.x), Math.round(it.y), it.m, Math.round(it.z || 0)];
+const unpackItem = a => ({ id: a[0], k: a[1], t: a[2], r: a[3], q: a[4], x: a[5], y: a[6], m: a[7], z: a[8] || 0 });
 
 /* ---------------------------------------------------------------------
    6. STAN KLIENTA (wspólny dla hosta i gości — to, co jest rysowane)
@@ -3161,6 +3275,10 @@ function buildScene(W, texSize) {
       }
       if (o.crenel) for (let a = 6; a < Math.max(o.w, o.h) - 6; a += 32) stoneM.box(hz ? o.x + a + 8 : o.x + o.w / 2, g0 + hh + 14, hz ? o.y + o.h / 2 : o.y + a + 8, hz ? 16 : o.w, 28, hz ? o.h : 16, bc, 0.05, 0, 0.012);
     }
+    else if (o.k === 'door' && o.bid !== undefined) { // ściana nad drzwiami (na wyższych piętrach nie ma dziury)
+      const bc = wallColor(o), hh = wallHgt(o);
+      if (hh > 170) wallM(bStyle(o)).box(o.x + o.w / 2, g0 + (165 + hh) / 2, o.y + o.h / 2, o.w, hh - 165, o.h, bc, 0, 0, 0.01);
+    }
     else if (o.k === 'window') {
       const bc = wallColor(o), hh = wallHgt(o);
       wallM(bStyle(o)).box(o.x + o.w / 2, g0 + 27, o.y + o.h / 2, o.w, 54, o.h, bc, 0, 0, 0.01); wallM(bStyle(o)).box(o.x + o.w / 2, g0 + (135 + hh) / 2, o.y + o.h / 2, o.w, hh - 135, o.h, bc, 0, 0, 0.01);
@@ -3235,7 +3353,7 @@ function buildScene(W, texSize) {
     g.position.set(rand(-3000, W.size + 3000), rand(1900, 2600), rand(-3000, W.size + 3000)); S.clouds.push(g); sc.add(g);
   }
   const std = (opt) => { for (const k in opt) if (opt[k] === undefined) { delete opt[k]; } return new THREE.MeshStandardMaterial(Object.assign({ vertexColors: true, roughness: 0.85, metalness: 0 }, opt)); };
-  const TS = { brick: R3.tex.brick, plaster: R3.tex.plaster2, wood: R3.tex.wood, panel: R3.tex.panel, metal: R3.tex.metal2 };
+  const TS = { stone: R3.tex.stone2, brick: R3.tex.brick, plaster: R3.tex.plaster2, wood: R3.tex.wood, panel: R3.tex.panel, metal: R3.tex.metal2 };
   const list = [[st, std({ roughness: 0.7 })], [trim, std({ roughness: 0.6 })], [stoneM, std({ map: R3.tex.stone2.map, normalMap: R3.tex.stone2.normalMap })], [cont, std({ map: R3.tex.metal2.map, normalMap: R3.tex.metal2.normalMap, metalness: 0.4, roughness: 0.55 })],
     [bark, std({ map: R3.tex.bark.map, normalMap: R3.tex.bark.normalMap })], [rocks, std({ map: R3.tex.stone2.map, normalMap: R3.tex.stone2.normalMap, roughness: 0.9 })]];
   for (const k in wallMs) { const ts = TS[k] || TS.plaster; list.push([wallMs[k], std({ map: ts.map, normalMap: ts.normalMap, metalness: k === 'metal' ? 0.35 : 0, roughness: k === 'metal' ? 0.5 : 0.85 })]); }
@@ -3269,7 +3387,9 @@ function buildScene(W, texSize) {
     const sp2 = new THREE.Mesh(GEO.box, fm); sp2.scale.set(60, 30, 60); sp2.position.set(cx, g0 + b.hgt + 15, cz); sc.add(sp2);
     const bl = new THREE.Mesh(GEO.sph, new THREE.MeshBasicMaterial({ color: 0xff2020 })); bl.scale.setScalar(7); bl.position.set(cx, g0 + b.hgt + 265, cz); sc.add(bl); S.skyLight = bl;
   }
+  buildFloors(S, sc, W, H);
   for (const b of W.buildings) {
+    if (b.floors) continue; // dach budynku piętrowego to zwykły strop (da się na nim stanąć)
     const g0 = H(b.x + b.w / 2, b.y + b.h / 2), hh = b.hgt, o = 10, horiz = b.w >= b.h, L = horiz ? b.w : b.h, D = horiz ? b.h : b.w;
     const parts = [];
     if (b.flat) {
@@ -3363,7 +3483,25 @@ function buildScene(W, texSize) {
   }
   S.vehs = new Map();
   // burza
-  S.storm = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 128, 1, true), new THREE.MeshBasicMaterial({ color: 0x9b4dff, transparent: true, opacity: 0.32, side: THREE.DoubleSide, depthWrite: false, fog: false }));
+  // ściana burzy: animowane pasy energii, dobrze widoczne z daleka
+  S.stormMat = new THREE.ShaderMaterial({
+    uniforms: { t: { value: 0 }, op: { value: 0.6 } }, transparent: true, side: THREE.DoubleSide, depthWrite: false,
+    vertexShader: 'varying vec2 vUv; varying vec3 vW; void main(){ vUv = uv; vec4 w = modelMatrix * vec4(position,1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }',
+    fragmentShader: `uniform float t; uniform float op; varying vec2 vUv; varying vec3 vW;
+      float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233))) * 43758.5453); }
+      float n(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f); return mix(mix(h(i),h(i+vec2(1,0)),f.x), mix(h(i+vec2(0,1)),h(i+vec2(1,1)),f.x), f.y); }
+      void main(){
+        float a = vUv.x * 220.0, y = vW.y;
+        float s = n(vec2(a * 0.6 + t * 0.4, y * 0.004 - t * 0.5)) * 0.6 + n(vec2(a * 2.0 - t, y * 0.012 + t * 1.3)) * 0.4;
+        float bands = smoothstep(0.55, 0.95, sin(y * 0.02 - t * 3.0 + s * 4.0) * 0.5 + 0.5);
+        float base = smoothstep(0.0, 140.0, y) * (1.0 - smoothstep(1400.0, 3600.0, y));
+        vec3 col = mix(vec3(0.45, 0.12, 0.85), vec3(0.95, 0.55, 1.0), bands * 0.8 + s * 0.3);
+        float edge = exp(-max(y, 0.0) / 60.0) * 0.8;
+        gl_FragColor = vec4(col + edge, clamp((0.35 + bands * 0.35 + s * 0.2) * op * (0.4 + base) + edge, 0.0, 0.92));
+      }` });
+  S.storm = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 160, 1, true), S.stormMat);
+  S.stormGround = new THREE.Mesh(new THREE.RingGeometry(0.985, 1.0, 160, 1), new THREE.MeshBasicMaterial({ color: 0xd070ff, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false, fog: false }));
+  S.stormGround.rotation.x = -Math.PI / 2; S.stormGround.visible = false; sc.add(S.stormGround);
   S.storm.visible = false; sc.add(S.storm);
   S.nextRing = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 128, 1, true), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.1, side: THREE.DoubleSide, depthWrite: false }));
   S.nextRing.visible = false; sc.add(S.nextRing);
@@ -3576,7 +3714,7 @@ function syncScene(S, t, dt, viewer, fp) {
     }
   }
   const vb = viewer ? W.buildingAt(viewer.x, viewer.y) : null;
-  for (const r of S.roofs) { r.a = lerp(r.a, vb === r.b ? 0.15 : 1, Math.min(1, dt * 7)); for (const m of r.mats) { m.opacity = r.a; m.depthWrite = r.a > 0.95; } }
+  for (const r of S.roofs) { r.a = lerp(r.a, vb === r.b && !(viewer.z > r.b.hgt - 60) ? 0.15 : 1, Math.min(1, dt * 7)); for (const m of r.mats) { m.opacity = r.a; m.depthWrite = r.a > 0.95; } }
   if (S.mill) S.mill.rotation.x = t * 0.8;
   if (S.radar) S.radar.rotation.y = t * 0.7;
   for (const g of S.pads) g.userData.arrow.position.y = 24 + Math.sin(t * 5) * 6;
@@ -3605,12 +3743,12 @@ function syncScene(S, t, dt, viewer, fp) {
       const col = itemColor(it);
       const ring = new THREE.Mesh(GEO.plane, new THREE.MeshBasicMaterial({ map: R3.tex.ring, color: col, transparent: true, opacity: 0.85, depthWrite: false, blending: THREE.AdditiveBlending })); ring.rotation.x = -Math.PI / 2; ring.scale.set(56, 56, 1); ring.position.y = 2; sp.add(ring); sp.userData.ring = ring;
       const gl = new THREE.Sprite(new THREE.SpriteMaterial({ map: radialTex(), color: col, transparent: true, opacity: 0.45, depthWrite: false, blending: THREE.AdditiveBlending })); gl.scale.set(50, 50, 1); gl.position.y = 14; sp.add(gl);
-      if (it.k === 'w' && it.r >= 3) { const bm = new THREE.Sprite(new THREE.SpriteMaterial({ map: R3.tex.beam, color: col, transparent: true, opacity: 0.7, depthWrite: false, blending: THREE.AdditiveBlending })); bm.scale.set(12, 170, 1); bm.position.y = 85; sp.add(bm); }
+      if (it.k === 'w') { const bm = new THREE.Sprite(new THREE.SpriteMaterial({ map: R3.tex.beam, color: col, transparent: true, opacity: 0.7, depthWrite: false, blending: THREE.AdditiveBlending })); bm.scale.set(12, 170, 1); bm.position.y = 85; sp.add(bm); }
       S.items.set(it.id, sp); S.scene.add(sp);
     }
     let x = it.x, y = it.y, hop = 0;
     if (it.popT) { const f = (t - it.popT) / 0.5; if (f < 1) { x = lerp(it.popX, it.x, f); y = lerp(it.popY, it.y, f); hop = Math.sin(f * Math.PI) * 55; } else it.popT = 0; }
-    sp.position.set(x, H(x, y) + hop, y); sp.userData.ic.position.y = 22 + Math.sin(t * 2.5 + it.id) * 3; sp.userData.ic.rotation.y = t * 1.2 + it.id; sp.userData.ring.scale.setScalar(50 + Math.sin(t * 3 + it.id) * 6);
+    sp.position.set(x, H(x, y) + (it.z || 0) + hop, y); sp.userData.ic.position.y = 22 + Math.sin(t * 2.5 + it.id) * 3; sp.userData.ic.rotation.y = t * 1.2 + it.id; sp.userData.ring.scale.setScalar(50 + Math.sin(t * 3 + it.id) * 6);
   }
   // gracze (animowany model robota albo zapasowy model proceduralny)
   for (const [id, md] of S.players) {
@@ -3694,10 +3832,15 @@ function syncScene(S, t, dt, viewer, fp) {
   // burza
   const z = G.zone;
   if (z) {
-    S.storm.visible = true; S.storm.scale.set(Math.max(1, z[2]), 4000, Math.max(1, z[2])); S.storm.position.set(z[0], 1800, z[1]);
-    S.storm.material.opacity = 0.28 + Math.sin(t * 2) * 0.04;
+    S.storm.visible = true; S.storm.scale.set(Math.max(1, z[2]), 4000, Math.max(1, z[2])); S.storm.position.set(z[0], 1960, z[1]);
+    S.stormMat.uniforms.t.value = t; S.stormMat.uniforms.op.value = 0.75 + Math.sin(t * 2) * 0.08;
+    S.stormGround.visible = true; S.stormGround.scale.setScalar(Math.max(1, z[2])); S.stormGround.position.set(z[0], 70, z[1]);
+    // poza strefą: fioletowa mgła
+    const vw = viewer || myPlayer(), outZ = vw && d2(vw.x, vw.y, z[0], z[1]) > z[2] * z[2];
+    S.stormOut = lerp(S.stormOut || 0, outZ ? 1 : 0, Math.min(1, dt * 3));
+    const sc0 = S.scene; if (sc0.fog) { sc0.fog.color.setRGB(lerp(0.79, 0.45, S.stormOut), lerp(0.89, 0.2, S.stormOut), lerp(0.96, 0.7, S.stormOut)); sc0.fog.far = lerp(7800, 1400, S.stormOut); sc0.fog.near = lerp(1500, 50, S.stormOut); }
     S.nextRing.visible = z[6] !== 2 && z[5] > 0; S.nextRing.scale.set(Math.max(1, z[5]), 400, Math.max(1, z[5])); S.nextRing.position.set(z[3], 150, z[4]);
-  } else { S.storm.visible = false; S.nextRing.visible = false; }
+  } else { S.storm.visible = false; S.nextRing.visible = false; if (S.stormGround) S.stormGround.visible = false; }
   // cząsteczki
   let nN = 0, nA = 0;
   const pn = S.pNorm, pa = S.pAdd, PN = pn.g.attributes, PA = pa.g.attributes;
@@ -3828,6 +3971,45 @@ function buildCar(id) {
     wheels.push(w);
   }
   return { g, wheels, spin: 0 };
+}
+/** Stropy, schody i balustrady budynków piętrowych */
+function buildFloors(S, sc, W, H) {
+  if (!W.plats.length) return;
+  const fl = new Merger(true), rf = new Merger(true), stM = new Merger(true), rail = new Merger();
+  const woodC = col3('#b98a5a'), tileC = col3('#c9c3b6'), roofC = col3('#8d8b86'), stepC = col3('#a39a8c'), edgeC = col3('#e8e4dc');
+  for (const p of W.plats) {
+    const b = W.buildings[p.bid] || {}, g = p.g;
+    const M = p.roof ? rf : fl, col = p.roof ? roofC : (b.floor === 'wood' ? woodC : tileC);
+    M.box(p.x + p.w / 2, g + p.z - 7, p.y + p.h / 2, p.w + 2, 14, p.h + 2, col, 0.02, 0, 0.012);
+  }
+  for (const r of W.ramps) {
+    const g = r.g, n = Math.max(6, Math.round((r.z1 - r.z0) / 17)), alongY = r.ax === 'y', L = alongY ? r.h : r.w;
+    for (let i = 0; i < n; i++) {
+      const t0 = i / n, t1 = (i + 1) / n, top = r.z0 + (r.z1 - r.z0) * t1, a = (r.dir > 0 ? (t0 + t1) / 2 : 1 - (t0 + t1) / 2) * L, d = L / n + 0.5;
+      const cx = alongY ? r.x + r.w / 2 : r.x + a, cy = alongY ? r.y + a : r.y + r.h / 2, hgt = top - r.z0;
+      stM.box(cx, g + r.z0 + hgt / 2, cy, alongY ? r.w : d, hgt, alongY ? d : r.h, i % 2 ? stepC : stepC.clone().multiplyScalar(0.92), 0, 0, 0.012);
+      stM.box(cx, g + top + 0.5, cy, alongY ? r.w + 1 : d * 0.25, 1.5, alongY ? d * 0.25 : r.h + 1, edgeC, 0); // krawędź stopnia
+    }
+    // balustrada wzdłuż schodów (od strony pomieszczenia)
+    const b = W.buildings[r.bid]; if (!b) continue;
+    const st = b.stair, inner = alongY ? (Math.abs(r.x - st.x) < 1 ? r.x + r.w : r.x) : (Math.abs(r.y - st.y) < 1 ? r.y + r.h : r.y);
+    if ((alongY && Math.abs(inner - (st.x + st.w)) < 2) || (!alongY && Math.abs(inner - (st.y + st.h)) < 2) || (alongY && Math.abs(inner - st.x) < 2) || (!alongY && Math.abs(inner - st.y) < 2)) {
+      for (let i = 0; i <= 6; i++) { const t = i / 6, h = r.z0 + (r.z1 - r.z0) * (r.dir > 0 ? t : 1 - t), a = t * L; rail.box(alongY ? inner : r.x + a, g + h + 22, alongY ? r.y + a : inner, 2.5, 44, 2.5, col3('#3a3d42'), 0); }
+    }
+  }
+  // pasy międzypiętrowe na elewacji
+  for (const b of W.buildings) if (b.floors) {
+    const g0 = H(b.x + b.w / 2, b.y + b.h / 2), bc = col3(b.wallC).multiplyScalar(0.8);
+    for (let k = 1; k <= b.floors; k++) for (const [x, y, w, d] of [[b.x + b.w / 2, b.y - 1, b.w + 4, 4], [b.x + b.w / 2, b.y + b.h + 1, b.w + 4, 4], [b.x - 1, b.y + b.h / 2, 4, b.h + 4], [b.x + b.w + 1, b.y + b.h / 2, 4, b.h + 4]]) rail.box(x, g0 + k * FLOOR_H - 4, y, w, 8, d, bc, 0);
+    // attyka dachu
+    for (const [x, y, w, d] of [[b.x + b.w / 2, b.y + 7, b.w, 14], [b.x + b.w / 2, b.y + b.h - 7, b.w, 14], [b.x + 7, b.y + b.h / 2, 14, b.h], [b.x + b.w - 7, b.y + b.h / 2, 14, b.h]]) rail.box(x, g0 + b.hgt + 3, y, w + 2, 6, d + 2, col3('#d8d4cc'), 0);
+  }
+  const tex = (k) => R3.tex[k] || {};
+  const m1 = fl.mesh(new THREE.MeshStandardMaterial({ vertexColors: true, map: tex('planks2').map, normalMap: tex('planks2').normalMap, roughness: 0.75 }));
+  const m2 = rf.mesh(new THREE.MeshStandardMaterial({ vertexColors: true, map: tex('stone2').map, normalMap: tex('stone2').normalMap, roughness: 0.9 }));
+  const m3 = stM.mesh(new THREE.MeshStandardMaterial({ vertexColors: true, map: tex('stone2').map, roughness: 0.8 }));
+  for (const m of [m1, m2, m3]) { m.castShadow = true; m.receiveShadow = true; sc.add(m); }
+  if (!rail.empty) sc.add(rail.mesh(new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.6, roughness: 0.4 })));
 }
 function buildQuad(id) {
   const g = new THREE.Group(), cols = [0xd63031, 0x0984e3, 0x00b894, 0xfdcb6e, 0x6c5ce7, 0xe17055];
@@ -4168,7 +4350,7 @@ function buildGun(t, r) {
 /** Model 3D przedmiotu leżącego na ziemi */
 function buildItemModel(it) {
   if (it.k === 'a' && Assets.ready) { const am = buildAssetAmmo(it.t); if (am) return am; }
-  if (it.k === 'w' || it.k === 'c') { const g = buildGun(it.t, it.r); const s = it.k === 'w' ? 1.2 : 1.6; g.scale.setScalar(s); return g; }
+  if (it.k === 'w' || it.k === 'c') { const g = buildGun(it.t, it.r); const s = it.k === 'w' ? 1.65 : 1.9; g.scale.setScalar(s); return g; }
   const g = new THREE.Group(), col = AMMO[it.t].color;
   const box = new THREE.Mesh(GEO.box, stdMat('ammo_' + it.t, { color: 0x3c4a2c, roughness: 0.7 })); box.scale.set(22, 12, 14); box.position.y = 6; g.add(box);
   const lbl = new THREE.Mesh(GEO.box, stdMat('ammo_l' + it.t, { color: col, roughness: 0.5 })); lbl.scale.set(22.4, 5, 14.4); lbl.position.y = 7; g.add(lbl);
@@ -4674,7 +4856,15 @@ function drawHUD(t, viewer) {
   if (G.flashStorm > 0) { c.fillStyle = 'rgba(150,60,255,' + G.flashStorm * 0.5 + ')'; c.fillRect(0, 0, VW, VH); }
   if (G.flash > 0) { const g = c.createRadialGradient(VW / 2, VH / 2, VH * 0.3, VW / 2, VH / 2, VH * 0.8); g.addColorStop(0, 'rgba(255,0,0,0)'); g.addColorStop(1, 'rgba(255,0,0,' + G.flash + ')'); c.fillStyle = g; c.fillRect(0, 0, VW, VH); }
   const outside = G.zone && viewer && viewer.alive && d2(viewer.x, viewer.y, G.zone[0], G.zone[1]) > G.zone[2] * G.zone[2];
-  if (outside) { c.fillStyle = 'rgba(120,40,210,' + (0.16 + Math.sin(t * 4) * 0.05) + ')'; c.fillRect(0, 0, VW, VH); }
+  if (outside) {
+    c.fillStyle = 'rgba(120,40,210,' + (0.16 + Math.sin(t * 4) * 0.05) + ')'; c.fillRect(0, 0, VW, VH);
+    const dd = Math.round((Math.sqrt(d2(viewer.x, viewer.y, G.zone[0], G.zone[1])) - G.zone[2]) / 10);
+    panel(c, VW / 2 - 190, 92, 380, 46, 12, 'rgba(70,10,120,0.85)');
+    hudText(c, '⚠ JESTEŚ W BURZY! Biegnij do strefy (' + dd + ' m)', VW / 2, 115, 17, '#f4d6ff', 'center', 900);
+    // strzałka do środka strefy
+    const a = angWrap(Math.atan2(G.zone[1] - viewer.y, G.zone[0] - viewer.x) - G.yaw);
+    c.save(); c.translate(VW / 2, 170); c.rotate(a); c.fillStyle = '#e8b0ff'; c.beginPath(); c.moveTo(0, -20); c.lineTo(14, 10); c.lineTo(0, 3); c.lineTo(-14, 10); c.closePath(); c.fill(); c.restore();
+  }
   if (alive && me && G.vpMap.get(G.myId).hp < 30) { const a = 0.15 + Math.sin(t * 5) * 0.1; const g = c.createRadialGradient(VW / 2, VH / 2, VH * 0.35, VW / 2, VH / 2, VH * 0.85); g.addColorStop(0, 'rgba(200,0,0,0)'); g.addColorStop(1, 'rgba(200,0,0,' + a + ')'); c.fillStyle = g; c.fillRect(0, 0, VW, VH); }
   // wskaźniki kierunku obrażeń
   for (const h of G.hurt) {
@@ -4737,7 +4927,7 @@ function drawHUD(t, viewer) {
   }
   if (me && me.toast) { G.msgToast = { text: me.toast, t0: nowS() }; me.toast = ''; }
   if (G.msgToast) { const a = t - G.msgToast.t0; if (a > 2) G.msgToast = null; else { c.globalAlpha = a > 1.6 ? (2 - a) / 0.4 : 1; hudText(c, G.msgToast.text, VW / 2, VH - 200, 16, '#ffb3b3', 'center', 700); c.globalAlpha = 1; } }
-  if (outside) hudText(c, '⚠ JESTEŚ W BURZY! UCIEKAJ DO STREFY ⚠', VW / 2, 90, 20, '#e7b3ff', 'center', 900);
+  // (ostrzeżenie o burzy rysowane wyżej)
   if (G.showMap) {
     c.fillStyle = 'rgba(5,6,16,0.7)'; c.fillRect(0, 0, VW, VH);
     const S = Math.min(VW, VH) * 0.86; drawMapContent(c, VW / 2 - S / 2, VH / 2 - S / 2, S, true, viewer);
@@ -4801,7 +4991,7 @@ function drawLoadout(c, t, me) {
   panel(c, ax - 10, ay - 12, 166, AMMO_KEYS.length * 22 + 12, 10);
   AMMO_KEYS.forEach((k, i) => { c.fillStyle = AMMO[k].color; c.fillRect(ax, ay + i * 22 - 5, 10, 10); hudText(c, AMMO[k].name, ax + 16, ay + i * 22, 11, '#cfd5ea', 'left', 600); hudText(c, G.settings.mods.infAmmo ? '∞' : String(me.ammo[k]), ax + 146, ay + i * 22, 12, '#fff', 'right', 800); });
   // podpowiedź interakcji
-  let tgt = findInteract(G.world, G.items.values(), v.x, v.y);
+  let tgt = findInteract(G.world, G.items.values(), v.x, v.y, v.z);
   if (me.veh) tgt = { type: 'veh_out', car: vehKind(me.veh) === 'car' };
   else if (!tgt || tgt.type !== 'item') { for (const q of G.vehicles || []) if (!q[4] && d2(v.x, v.y, q[1], q[2]) < (vehKind(q[0]) === 'car' ? 85 : 70) ** 2) { tgt = { type: 'veh_in', car: vehKind(q[0]) === 'car' }; break; } }
   if (me.veh) { const q = (G.vehicles || []).find(q2 => q2[0] === me.veh); if (q) { panel(c, VW / 2 - 90, sy - 130, 180, 40, 10); hudText(c, Math.abs(Math.round(q[5] * 0.12)) + ' km/h', VW / 2, sy - 110, 22, '#fff', 'center', 900); } }
@@ -4978,7 +5168,7 @@ function drawWorldOverlay(S, viewer, fp, t) {
   }
   // etykieta przedmiotu w zasięgu
   if (fp && viewer) {
-    const it = findInteract(W, G.items.values(), viewer.x, viewer.y);
+    const it = findInteract(W, G.items.values(), viewer.x, viewer.y, viewer.z);
     if (it && it.type === 'item') {
       const p = project(S, it.it.x, 60 + W.terrainH(it.it.x, it.it.y), it.it.y);
       if (p) { const col = itemColor(it.it), label = itemName(it.it) + (it.it.k === 'w' ? ' (' + RARITY[it.it.r].name + ')' : it.it.q > 1 ? ' ×' + it.it.q : ''); c.font = '700 14px Segoe UI'; const w = c.measureText(label).width + 18; panel(c, p.x - w / 2, p.y - 14, w, 26, 7, 'rgba(10,12,28,0.85)'); c.strokeStyle = col; c.lineWidth = 2; rr(c, p.x - w / 2, p.y - 14, w, 26, 7); c.stroke(); hudText(c, label, p.x, p.y - 1, 14, col, 'center', 700); }
